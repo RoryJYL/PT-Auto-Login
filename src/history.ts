@@ -8,8 +8,8 @@ const HKT_OFFSET_MS = 8 * 60 * 60 * 1000
 const DAY_MS = 24 * 60 * 60 * 1000
 
 /**
- * 按香港时区切日。cron 是 UTC 16:00，本地正好 0 点，
- * 用 toISOString() 直接取日期会把今天的记录写成昨天。
+ * 按香港时区切日。Workers 默认跑在 UTC，
+ * 用 toISOString() 直接取日期在凌晨 0–8 点会把当天记录算成前一天。
  */
 export function hktDate(at: Date = new Date()): string {
   return new Date(at.getTime() + HKT_OFFSET_MS).toISOString().slice(0, 10)

@@ -286,7 +286,7 @@
         const runs = Array.isArray(data.runs) ? data.runs : [];
         if (runs.length === 0) {
           wrap.replaceChildren(
-            message("cron 每天 0 点（香港时间）跑一次，跑完这里就有数据。"),
+            message("cron 每天 10:30（香港时间）跑一次，跑完这里就有数据。"),
           );
           return;
         }

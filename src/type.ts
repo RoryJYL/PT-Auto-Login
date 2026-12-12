@@ -1,7 +1,9 @@
 export type SiteConfig = {
   name: string
   url: string
-  cookies: string
+  cookies?: string
+  apiKey?: string
+  maxInactiveDays?: number
 }
 
 export type TaskConfig = SiteConfig & {
@@ -19,7 +21,7 @@ export type TaskResult = {
 
 /** 一次 cron 运行的快照，KV 里一天一个 key */
 export type RunRecord = {
-  /** 香港时区的 YYYY-MM-DD，cron 跑在 UTC 16:00，正好是本地 0 点 */
+  /** 香港时区的 YYYY-MM-DD（cron 跑在 UTC 02:30，即本地 10:30） */
   date: string
   startedAt: string
   finishedAt: string

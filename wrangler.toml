@@ -16,4 +16,4 @@ binding = "PAL"
 id = "dc2d2a2880fe409183508e2cda96282e"
 
 [triggers]
-crons = ["0 16 * * *"]
+crons = ["30 2 * * *"]

@@ -5,6 +5,8 @@ const MAX_ATTEMPTS = 3
 const RETRY_BASE_DELAY = 5_000
 /** 再久就不该在 cron 里等了，宁可报失败 */
 const MAX_RETRY_DELAY = 60_000
+const DEFAULT_MTEAM_MAX_INACTIVE_DAYS = 20
+const DAY_MS = 24 * 60 * 60 * 1000
 /** NexusPHP 未登录时统一跳转到 login.php */
 const LOGIN_URL = 'login.php'
 /** HAIDAN 首页在服务端渲染的“今天已打卡”标记 */
@@ -29,9 +31,12 @@ export async function runCookieTasks(
           return visitTask(taskConfig)
         case 'HAIDAN':
           return haidanSignInTask(taskConfig)
+        case 'MTEAM':
+        case 'M-TEAM':
+          return mteamCheckTask(taskConfig)
         default:
           throw new Error(
-            `[UNSUPPORTED SITE] name=${taskConfig.name} url=${taskConfig.url}，目前只支持 HDFans / BTSCHOOL / HAIDAN`,
+            `[UNSUPPORTED SITE] name=${taskConfig.name} url=${taskConfig.url}，目前只支持 HDFans / BTSCHOOL / HAIDAN / MTEAM`,
           )
       }
     }),
@@ -59,13 +64,14 @@ function normalizeSiteName(name: string) {
  * 直接访问页面，用于只需要保持活跃度的站点（HDFans / BTSCHOOL）
  */
 async function visitTask({ name, url, cookies, delay }: TaskConfig) {
+  const cookieHeader = requireCookies(name, cookies)
   await sleep(delay)
   const statuses: number[] = []
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     // 手动处理重定向：cookie 失效会 302 到 login.php，自动跟随之后是 200 的登录页，会被误判成成功
     const response = await fetch(url, {
-      headers: requestHeaders(cookies),
+      headers: requestHeaders(cookieHeader),
       redirect: 'manual',
     })
     statuses.push(response.status)
@@ -107,11 +113,12 @@ async function visitTask({ name, url, cookies, delay }: TaskConfig) {
  * HAIDAN 的每日打卡就是首页按钮发起的 GET /signin.php，不需要浏览器
  */
 async function haidanSignInTask({ name, url, cookies, delay }: TaskConfig) {
+  const cookieHeader = requireCookies(name, cookies)
   const signinUrl = new URL('/signin.php', url)
   await sleep(delay)
 
   const response = await fetch(signinUrl, {
-    headers: requestHeaders(cookies),
+    headers: requestHeaders(cookieHeader),
     redirect: 'manual',
   })
   const location = response.headers.get('location') ?? ''
@@ -129,7 +136,7 @@ async function haidanSignInTask({ name, url, cookies, delay }: TaskConfig) {
 
   // 打卡接口只回一个 302，复查首页确认服务端确实记录了今天的打卡
   const page = await fetch(url, {
-    headers: requestHeaders(cookies),
+    headers: requestHeaders(cookieHeader),
     redirect: 'manual',
   })
   const body = await page.text()
@@ -140,6 +147,147 @@ async function haidanSignInTask({ name, url, cookies, delay }: TaskConfig) {
   }
 
   console.log(`[SIGNIN SUCCESS] ${name} 每日打卡完成`)
+}
+
+type MTeamProfileResponse = {
+  code?: string | number
+  message?: string
+  data?: {
+    memberStatus?: {
+      lastBrowse?: unknown
+    }
+  }
+}
+
+/**
+ * M-Team 仅在未访问网页超过阈值时触发告警（不刷假活跃，走官方只读 profile 接口）
+ */
+async function mteamCheckTask({
+  name,
+  url,
+  apiKey,
+  maxInactiveDays,
+  delay,
+}: TaskConfig) {
+  const trimmedKey = apiKey?.trim()
+  if (!trimmedKey) {
+    throw new Error(`[MTEAM FAILED] ${name} 缺少 apiKey 配置`)
+  }
+
+  const limitDays = maxInactiveDays ?? DEFAULT_MTEAM_MAX_INACTIVE_DAYS
+  if (!Number.isFinite(limitDays) || limitDays <= 0) {
+    throw new Error(
+      `[MTEAM FAILED] ${name} maxInactiveDays 配置无效：${maxInactiveDays}`,
+    )
+  }
+
+  const { profileUrl, origin } = resolveMTeamEndpoints(url)
+  await sleep(delay)
+  const statuses: number[] = []
+
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    const response = await fetch(profileUrl, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: {
+        'user-agent': BROWSER_HEADERS['user-agent'],
+        accept: 'application/json',
+        'accept-language': BROWSER_HEADERS['accept-language'],
+        'content-type': 'application/json',
+        origin,
+        'x-api-key': trimmedKey,
+      },
+    })
+    statuses.push(response.status)
+    const location = response.headers.get('location') ?? ''
+
+    if (response.status !== 200) {
+      if (!isRetryable(response.status) || attempt === MAX_ATTEMPTS) {
+        throw new Error(
+          `[MTEAM FAILED] ${name} ${profileUrl} HTTP ${response.status}${statusHint(response.status)}${location ? ` -> ${location}` : ''}，${await describe(response)}${attemptsHint(statuses)}`,
+        )
+      }
+
+      const wait = retryDelay(response, attempt)
+      console.warn(
+        `[MTEAM RETRY] ${name} HTTP ${response.status}${statusHint(response.status)}，${Math.round(wait / 1000)}s 后重试（${attempt}/${MAX_ATTEMPTS}）`,
+      )
+      await sleep(wait)
+      continue
+    }
+
+    let payload: MTeamProfileResponse
+    try {
+      payload = (await response.json()) as MTeamProfileResponse
+    } catch {
+      throw new Error(`[MTEAM FAILED] ${name} 返回的不是合法 JSON`)
+    }
+
+    if (
+      String(payload?.code ?? '') !== '0' ||
+      String(payload?.message ?? '').toUpperCase() !== 'SUCCESS'
+    ) {
+      throw new Error(
+        `[MTEAM FAILED] ${name} 接口返回异常（code=${payload?.code ?? '-'}，message=${payload?.message ?? '-'}）`,
+      )
+    }
+
+    const lastBrowse = payload?.data?.memberStatus?.lastBrowse
+    const lastBrowseMs =
+      typeof lastBrowse === 'string'
+        ? parseHktTimestamp(lastBrowse)
+        : Number.NaN
+    if (typeof lastBrowse !== 'string' || !Number.isFinite(lastBrowseMs)) {
+      throw new Error(
+        `[MTEAM FAILED] ${name} 响应里缺少有效的 lastBrowse：${String(lastBrowse)}`,
+      )
+    }
+
+    const inactiveDays = (Date.now() - lastBrowseMs) / DAY_MS
+    if (inactiveDays >= limitDays) {
+      throw new Error(
+        `距离上次访问已 ${Math.floor(inactiveDays)} 天（上次：${lastBrowse}，阈值 ${limitDays} 天），请尽快在电脑登录 M-Team`,
+      )
+    }
+
+    console.log(
+      `[MTEAM OK] ${name} 上次访问 ${lastBrowse}（已 ${Math.floor(Math.max(inactiveDays, 0))} 天，阈值 ${limitDays} 天）`,
+    )
+    return
+  }
+}
+
+function resolveMTeamEndpoints(rawUrl: string) {
+  const parsed = new URL(rawUrl)
+  const parts = parsed.hostname.split('.')
+  const apiHost =
+    parts.length >= 3
+      ? ['api', ...parts.slice(1)].join('.')
+      : `api.${parsed.hostname}`
+  const originHost =
+    parts[0] === 'api' && parts.length >= 3
+      ? ['kp', ...parts.slice(1)].join('.')
+      : parsed.hostname
+  return {
+    profileUrl: `${parsed.protocol}//${apiHost}/api/member/profile`,
+    origin: `${parsed.protocol}//${originHost}`,
+  }
+}
+
+function parseHktTimestamp(value: string): number {
+  const isoLike = value.trim().replace(' ', 'T')
+  const withZone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(isoLike)
+    ? isoLike
+    : `${isoLike}+08:00`
+  return Date.parse(withZone)
+}
+
+function requireCookies(name: string, cookies?: string): string {
+  const trimmed = cookies?.trim()
+  if (!trimmed) {
+    throw new Error(`[CONFIG FAILED] ${name} 缺少 cookies 配置`)
+  }
+  return trimmed
 }
 
 /** 失败时把能判断原因的信息都打出来：cf-ray 定位边缘，retry-after 是站点自己给的限流窗口 */
