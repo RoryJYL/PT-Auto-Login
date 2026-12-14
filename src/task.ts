@@ -197,6 +197,8 @@ async function mteamCheckTask({
         origin,
         'x-api-key': trimmedKey,
       },
+      // 查询本人无需传 uid，但省略请求体会返回「請求參數錯誤」。
+      body: '{}',
     })
     statuses.push(response.status)
     const location = response.headers.get('location') ?? ''

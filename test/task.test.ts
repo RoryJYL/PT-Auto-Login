@@ -92,7 +92,7 @@ describe('runCookieTasks', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
-  it('MTEAM 未超过默认 20 天阈值时返回成功并携带正确的请求头', async () => {
+  it('MTEAM 用空 JSON 对象查询本人资料，未超过默认 20 天阈值时返回成功', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-12-20T02:30:00Z'))
     const fetchMock = mockFetch(mteamProfile('2026-12-12 20:35:20'))
@@ -106,7 +106,9 @@ describe('runCookieTasks', () => {
     expect(requestUrl).toBe('https://api.m-team.cc/api/member/profile')
     expect(init?.method).toBe('POST')
     expect(init?.redirect).toBe('manual')
+    expect(init?.body).toBe('{}')
     expect(init?.headers).toMatchObject({
+      'content-type': 'application/json',
       'x-api-key': 'secret-api-key',
       origin: 'https://kp.m-team.cc',
     })
